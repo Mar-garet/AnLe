@@ -496,7 +496,7 @@ export class Store {
   }
 
   finishReviewNotification(id, round, recipientId, {state, messageId = null, error = null}) {
-    if (!['queued', 'delivered', 'failed', 'unknown'].includes(state)) throw new Error('Invalid review notification state');
+    if (!['queued', 'steered', 'delivered', 'failed', 'unknown'].includes(state)) throw new Error('Invalid review notification state');
     this.db.prepare(`UPDATE review_notifications SET state = ?, message_id = ?, error = ?, updated_at = ?
       WHERE review_id = ? AND round = ? AND recipient_id = ? AND state = 'sending'`)
       .run(state, messageId, error ? String(error).slice(0, 2000) : null, now(), id, round, recipientId);
@@ -687,16 +687,16 @@ export class Store {
       JOIN messages m ON m.id = c.message_id
       JOIN reviewer_pairs p ON p.space_id = m.space_id AND p.reviewer_id = m.recipient_id AND p.status = 'ready'
         AND (p.developer_id = m.sender_id OR (m.sender_id = 'human' AND m.reply_to IS NOT NULL))
-      WHERE c.state = 'waiting' AND m.state IN ('queued', 'unknown') ORDER BY m.rowid`).all();
+      WHERE c.state = 'waiting' AND m.state IN ('queued', 'steered', 'unknown') ORDER BY m.rowid`).all();
     return participantIds ? requests.filter(item => participantIds.has(item.sender_id) || participantIds.has(item.recipient_id) || participantIds.has(item.report_recipient)) : requests;
   }
 
   crReplyState(request) {
     const reply = this.db.prepare(`SELECT state FROM messages WHERE space_id = ? AND sender_id = ? AND recipient_id = ?
-      AND (reply_to = ? OR parent_message_id = ?) AND state IN ('queued', 'delivered', 'pending', 'unknown')
-      ORDER BY CASE WHEN state IN ('queued', 'delivered') THEN 0 ELSE 1 END, rowid DESC LIMIT 1`)
+      AND (reply_to = ? OR parent_message_id = ?) AND state IN ('queued', 'steered', 'delivered', 'pending', 'unknown')
+      ORDER BY CASE WHEN state IN ('queued', 'steered', 'delivered') THEN 0 ELSE 1 END, rowid DESC LIMIT 1`)
       .get(request.space_id, request.recipient_id, request.report_recipient || request.sender_id, request.id, request.id);
-    if (reply && ['queued', 'delivered'].includes(reply.state)) this.db.prepare("UPDATE cr_report_requests SET state = 'reported', updated_at = ? WHERE message_id = ? AND state = 'waiting'").run(now(), request.id);
+    if (reply && ['queued', 'steered', 'delivered'].includes(reply.state)) this.db.prepare("UPDATE cr_report_requests SET state = 'reported', updated_at = ? WHERE message_id = ? AND state = 'waiting'").run(now(), request.id);
     return reply?.state || null;
   }
 
@@ -797,7 +797,7 @@ const memberJoins = 'FROM members m LEFT JOIN member_presence p ON p.space_id = 
 const messageDetailsQuery = `SELECT m.rowid AS sequence, m.*, s.name AS space_name,
   r.read_at AS human_read_at, d.resolved_at AS human_resolved_at,
   CASE
-    WHEN EXISTS (SELECT 1 FROM messages x WHERE x.reply_to = m.id AND x.space_id = m.space_id AND x.sender_id = m.recipient_id AND x.recipient_id = m.sender_id AND x.state IN ('queued', 'delivered')) THEN 'replied'
+    WHEN EXISTS (SELECT 1 FROM messages x WHERE x.reply_to = m.id AND x.space_id = m.space_id AND x.sender_id = m.recipient_id AND x.recipient_id = m.sender_id AND x.state IN ('queued', 'steered', 'delivered')) THEN 'replied'
     WHEN EXISTS (SELECT 1 FROM messages x WHERE x.reply_to = m.id AND x.space_id = m.space_id AND x.sender_id = m.recipient_id AND x.recipient_id = m.sender_id AND x.state = 'unknown') THEN 'unknown'
     WHEN EXISTS (SELECT 1 FROM messages x WHERE x.reply_to = m.id AND x.space_id = m.space_id AND x.sender_id = m.recipient_id AND x.recipient_id = m.sender_id AND x.state = 'pending') THEN 'pending'
     WHEN EXISTS (SELECT 1 FROM messages x WHERE x.reply_to = m.id AND x.space_id = m.space_id AND x.sender_id = m.recipient_id AND x.recipient_id = m.sender_id AND x.state = 'failed') THEN 'failed'

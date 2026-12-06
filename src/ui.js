@@ -3,7 +3,7 @@ import {Box, Text, render, useApp, useInput, usePaste, useStdin, useStdout} from
 import {basename} from 'node:path';
 import stringWidth from 'string-width';
 import {ANLE_WORDMARK, ANLE_WORDMARK_WIDTH} from './brand.js';
-import {CodexClient} from './codex.js';
+import {CodexClient, queueToThread} from './codex.js';
 import {reconcileCRReports} from './cr-report.js';
 import {groupConversations} from './conversations.js';
 import {draftViewport, editDraft} from './editor.js';
@@ -12,7 +12,7 @@ import {deliveryLabel, humanNeedsAttention, replyLabel} from './message-status.j
 import {notifyHumanMessages} from './notifications.js';
 import {PET_COMPACT_WIDTH, PET_FRAME_MS, PET_SCENE_HEIGHT, PET_SCENE_WIDTH, petFrame} from './pet-animation.js';
 import {continueReview, reconcileReviews, startReview} from './review.js';
-import {ensureReviewerPair, prepareReadOnlySession, prepareReviewer, queueToReviewer, reviewerInstructions} from './reviewer.js';
+import {deliverToReviewer, ensureReviewerPair, prepareReadOnlySession, prepareReviewer, reviewerInstructions} from './reviewer.js';
 import {HUMAN, Store} from './store.js';
 import {introduce, replyMessage, sendMessage} from './messaging.js';
 import {MouseSequenceParser, positionForScrollbarRow, scrollbarGeometry} from './scroll.js';
@@ -499,8 +499,8 @@ function Console({store, nativeManager, inboxOnly, activityOnly, initialSpaceId}
     if (owner) {
       const developer = store.member(currentSpace.id, owner.developer_id);
       if (!developer) throw new Error('The paired coding session is missing');
-      await queueToReviewer(store, currentSpace.id, currentMember.thread_id,
-        reviewerInstructions(currentSpace, developer, store.reviewSettings(currentSpace.id).instructions));
+      await deliverToReviewer(store, currentSpace.id, currentMember.thread_id,
+        reviewerInstructions(currentSpace, developer, store.reviewSettings(currentSpace.id).instructions), queueToThread);
       return;
     }
     const assigned = await ensureReviewerPair({store, spaceId: currentSpace.id, developerId: currentMember.thread_id, client, retry: force});
@@ -633,8 +633,8 @@ function Console({store, nativeManager, inboxOnly, activityOnly, initialSpaceId}
         ? replyMessage(store, {spaceId: target.spaceId, senderId: HUMAN, replyTo: target.replyTo, body: value})
         : sendMessage(store, {spaceId: target.spaceId, senderId: HUMAN, to: target.member.thread_id, body: value});
       refreshStore();
-      await operation;
-      setNotice(`Message queued in ${target.member.name}'s original session.`);
+      const message = await operation;
+      setNotice(message.state === 'steered' ? `Message added to ${target.member.name}'s current turn.` : `Message queued in ${target.member.name}'s original session.`);
     } catch (error) {
       setInlineDrafts(current => current[key]?.text ? current : {...current, [key]: originalDraft});
       setNotice(error.deliveryState === 'unknown' ? 'Delivery UNKNOWN · check Activity before resending; draft kept' : error.message || String(error));
@@ -1553,7 +1553,7 @@ function sessionDisplayRows(entries, width, waitingMessages) {
   let pendingIndex = 0;
   function appendWaiting(message) {
     const label = message.sender_id === HUMAN ? 'YOU' : `AnLe · ${message.sender_name}`;
-    const state = {queued: 'QUEUED', pending: 'SENDING', failed: 'FAILED', unknown: 'UNKNOWN'}[message.state] || message.state.toUpperCase();
+    const state = deliveryLabel(message);
     rows.push({text: `▸ ${label} · ${state}`, heading: true, kind: message.state === 'failed' || message.state === 'unknown' ? 'error' : 'userMessage'});
     for (const line of wrapBody(safeTerminalText(message.body), Math.max(8, width - 6))) rows.push({text: `  ${line}`});
     rows.push({text: ' '});

@@ -3,6 +3,7 @@
 import readline from 'node:readline';
 import {CodexClient} from './codex.js';
 import {reconcileCRReports} from './cr-report.js';
+import {deliveryAccepted} from './message-status.js';
 import {Store} from './store.js';
 import {conversationForAgent, peerList, replyMessage, resolveAgentSpace, sendMessage} from './messaging.js';
 import {continueReview, reviewDetails, startReview, submitReview} from './review.js';
@@ -35,7 +36,7 @@ const tools = [
   },
   {
     name: 'get_message_status',
-    description: 'Check delivery and reply status for a message sent or received by this session. QUEUED means accepted by Codex, not read or processed.',
+    description: 'Check delivery and reply status for a message sent or received by this session. QUEUED means accepted for a new turn. STEERED means accepted into an active turn. Neither confirms the recipient has read the message.',
     inputSchema: {type: 'object', properties: {space_id: {type: 'string'}, message_id: {type: 'string', description: 'ID returned when the message was sent.'}}, required: ['message_id'], additionalProperties: false},
     annotations: {readOnlyHint: true, destructiveHint: false, openWorldHint: false},
   },
@@ -160,7 +161,7 @@ async function callTool(params) {
     if (!message || message.space_id !== space.id || (message.sender_id !== threadId && message.recipient_id !== threadId)) throw new Error('Message not found for this session');
     value = {id: message.id, conversation_id: message.conversation_id, from: message.sender_name, to: message.recipient_name, delivery: message.state,
       reply_expected: message.reply_expected == null ? null : !!message.reply_expected,
-      reply: message.reply_state || (message.reply_expected === 1 && ['queued', 'delivered'].includes(message.state) ? 'waiting' : null)};
+      reply: message.reply_state || (message.reply_expected === 1 && deliveryAccepted(message) ? 'waiting' : null)};
   } else if (params.name === 'get_conversation') {
     value = conversationForAgent(store, space.id, threadId, args.message_id);
   } else if (params.name === 'request_review') {

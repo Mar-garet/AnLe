@@ -39,7 +39,16 @@ wss.on('connection', ws => ws.on('message', raw => {
     appendFileSync(process.env.FAKE_EVENTS, JSON.stringify(req) + '\n');
     result = {thread:threads.find(thread => thread.id === req.params.threadId), sandbox:{type:'readOnly'}, approvalPolicy:'never'};
   }
-  else if (req.method === 'thread/turns/list') result = {data:[{id:`turn-${turns}`,status:'inProgress'}],nextCursor:null};
+  else if (req.method === 'thread/turns/list') {
+    const threadId = req.params.threadId;
+    const active = threadId === 'dev-1' ? {id:'coding-turn',status:'inProgress'} :
+      threadId === 'review-1' && turns ? {id:`turn-${turns}`,status:'inProgress'} : null;
+    result = {data:active ? [active] : [],nextCursor:null};
+  }
+  else if (req.method === 'turn/steer') {
+    appendFileSync(process.env.FAKE_EVENTS, JSON.stringify(req) + '\n');
+    result = {turnId:req.params.expectedTurnId};
+  }
   else if (req.method === 'thread/start') {
     appendFileSync(process.env.FAKE_EVENTS, JSON.stringify(req) + '\n');
     const thread = {id:`review-${++reviewers}`,cwd:req.params.cwd,name:'Reviewer',updatedAt:2,status:{type:'idle'}};
@@ -232,10 +241,12 @@ with tempfile.TemporaryDirectory(prefix='anle-review-terminal-', dir='/tmp') as 
         assert not submitted.get('isError'), submitted
         result = json.loads(submitted['content'][0]['text'])
         assert result['result']['freshness'] == 'current'
-        assert result['deliveries']['developer']['state'] in ('queued', 'sending')
-        until(lambda: db.execute("SELECT state FROM review_notifications WHERE review_id=? AND round=1 AND recipient_id='dev-1'", (review_id,)).fetchone()[0] == 'queued', 'review result was not queued to the developer')
+        assert result['deliveries']['developer']['state'] in ('steered', 'sending')
+        until(lambda: db.execute("SELECT state FROM review_notifications WHERE review_id=? AND round=1 AND recipient_id='dev-1'", (review_id,)).fetchone()[0] == 'steered', 'review result did not reach the active coding turn')
         assert db.execute("SELECT count(*) FROM messages WHERE recipient_id='human'").fetchone()[0] == 0, 'ordinary review should not reach the human inbox'
-        assert 'Authentication needs work' in (work / 'queue.log').read_text()
+        report = next(e['params'] for e in events() if e['method'] == 'turn/steer' and 'Authentication needs work' in e['params']['input'][0]['text'])
+        assert report['threadId'] == 'dev-1' and report['expectedTurnId'] == 'coding-turn'
+        assert 'Authentication needs work' not in (work / 'queue.log').read_text()
 
         (repo / 'auth.js').write_text('export const auth = "fixed";\n')
         until(lambda: db.execute('SELECT status FROM reviews WHERE id=?', (review_id,)).fetchone()[0] == 'waiting', 'review result was not saved')
@@ -280,14 +291,25 @@ with tempfile.TemporaryDirectory(prefix='anle-review-terminal-', dir='/tmp') as 
         sent = call_mcp('send_message', {'space_id':'default', 'to':'backend CR', 'message':'Review the login change.', 'reply_expected':True,
             'review_context':{'project_background':'Shared login service', 'base_branch':'main', 'development_branch':'feature/login'}}, 'dev-1')
         assert not sent.get('isError'), sent
-        sent_id = json.loads(sent['content'][0]['text'])['id']
+        delivery = json.loads(sent['content'][0]['text'])
+        sent_id = delivery['id']
+        assert delivery['state'] == 'steered', delivery
+        status = call_mcp('get_message_status', {'space_id':'default', 'message_id':sent_id}, 'dev-1')
+        assert json.loads(status['content'][0]['text'])['reply'] == 'waiting'
+        review_input = next(e['params'] for e in events() if e['method'] == 'turn/steer' and sent_id in e['params']['input'][0]['text'])
+        text = review_input['input'][0]['text']
+        assert review_input['threadId'] == reviewer_id and review_input['expectedTurnId'] == 'turn-3'
+        assert 'Project background: Shared login service' in text and 'Base branch/ref: main' in text
+        assert 'Development branch/ref: feature/login' in text
         queued_text = (work / 'queue.log').read_text()
-        assert 'Project background: Shared login service' in queued_text and 'Base branch/ref: main' in queued_text
-        assert 'Development branch/ref: feature/login' in queued_text
+        assert sent_id not in queued_text
         assert '--ask-for-approval\n' not in queued_text and '--sandbox\n' not in queued_text and '--cd\n' not in queued_text
         response = call_mcp('reply_message', {'space_id':'default', 'reply_to':sent_id, 'message':'Found an auth regression.'}, reviewer_id)
         assert not response.get('isError'), response
-        assert 'human_delivery' not in json.loads(response['content'][0]['text'])
+        reply = json.loads(response['content'][0]['text'])
+        assert reply['state'] == 'steered' and 'human_delivery' not in reply
+        status = call_mcp('get_message_status', {'space_id':'default', 'message_id':sent_id}, 'dev-1')
+        assert json.loads(status['content'][0]['text'])['reply'] == 'replied'
         assert db.execute("SELECT count(*) FROM messages WHERE recipient_id='human' AND body='Found an auth regression.'").fetchone()[0] == 0
         followup = call_mcp('send_message', {'space_id':'default', 'to':'backend CR', 'message':'Review the new policy.', 'reply_expected':True}, 'dev-1')
         followup_id = json.loads(followup['content'][0]['text'])['id']

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {CodexClient} from '../src/codex.js';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {join} from 'node:path';
+import {WebSocketServer} from 'ws';
+import {CodexClient, deliverToThread} from '../src/codex.js';
 
 test('lists live sessions that have not yet been saved to thread history', async () => {
   const client = new CodexClient('/unused');
@@ -34,4 +38,60 @@ test('ignores a loaded session that closes while its metadata is being read', as
     throw new Error(`Unexpected request: ${method}`);
   };
   assert.deepEqual(await client.listThreads(), []);
+});
+
+test('falls back to queue only when Codex confirms steer was not accepted', async t => {
+  const directory = await mkdtemp('/tmp/anle-steer-test-');
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const socket = join(directory, 'server.sock');
+  const log = join(directory, 'queue.log');
+  await writeFile(join(directory, 'codex'), `#!/bin/sh\nprintf '%s\\n' "$@" >> "$ANLE_TEST_QUEUE_LOG"\n`, {mode: 0o755});
+  const originalPath = process.env.PATH;
+  const originalLog = process.env.ANLE_TEST_QUEUE_LOG;
+  process.env.PATH = `${directory}:${originalPath}`;
+  process.env.ANLE_TEST_QUEUE_LOG = log;
+  t.after(() => {
+    process.env.PATH = originalPath;
+    if (originalLog === undefined) delete process.env.ANLE_TEST_QUEUE_LOG;
+    else process.env.ANLE_TEST_QUEUE_LOG = originalLog;
+  });
+
+  let mode;
+  const rejections = [
+    'no active turn to steer',
+    'expected active turn id `old-turn` but found `new-turn`',
+    'cannot steer a review turn',
+  ];
+  const http = createServer();
+  const server = new WebSocketServer({server: http});
+  await new Promise((resolve, reject) => { http.once('error', reject); http.listen(socket, resolve); });
+  t.after(() => { for (const ws of server.clients) ws.terminate(); server.close(); http.close(); });
+  server.on('connection', ws => ws.on('message', raw => {
+    const {id, method} = JSON.parse(raw);
+    if (id == null) return;
+    const send = (result, error) => ws.send(JSON.stringify({id, result, error}));
+    if (method === 'initialize') send({});
+    else if (method === 'thread/loaded/list') send({data: ['busy']});
+    else if (method === 'thread/turns/list') send({data: [{id: 'old-turn', status: 'inProgress'}]});
+    else if (method === 'turn/steer' && mode === 'disconnect') ws.terminate();
+    else if (method === 'turn/steer') send(undefined, {code: -32602, message: mode});
+    else send(undefined, {code: -32601, message: 'Method not found'});
+  }));
+
+  for (const rejection of [...rejections, 'disconnect']) {
+    mode = rejection;
+    const client = new CodexClient(socket);
+    await client.open();
+    try {
+      if (rejection === 'disconnect') {
+        await assert.rejects(deliverToThread('busy', rejection, client), {deliveryState: 'unknown'});
+      } else {
+        assert.equal(await deliverToThread('busy', rejection, client), 'queued');
+      }
+    } finally { client.close(); }
+  }
+  const queued = (await readFile(log, 'utf8')).trimEnd().split('\n');
+  assert.equal(queued.filter(arg => arg === 'queue').length, rejections.length);
+  assert.equal(queued.filter(arg => arg === `unix://${socket}`).length, rejections.length);
+  assert.ok(!queued.includes('disconnect'));
 });

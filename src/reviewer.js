@@ -1,5 +1,5 @@
 import {isAbsolute} from 'node:path';
-import {CodexClient, queueToThread} from './codex.js';
+import {CodexClient, deliverToThread} from './codex.js';
 
 export const REVIEWER_ROLE = 'Dedicated code reviewer: correctness, project conventions, reuse, and concrete evidence.';
 
@@ -82,7 +82,7 @@ export async function prepareReadOnlySession(client, reviewerId, {cwd, preset} =
     const configured = preset ? await effectiveInstructions(client, cwd, preset) : undefined;
     session = await client.request('thread/resume', {threadId: reviewerId, ...(cwd ? {cwd} : {}), excludeTurns: true, sandbox: 'read-only', approvalPolicy: 'never', ...(configured ? {developerInstructions: configured} : {})});
   } else session = await client.request('thread/resume', {threadId: reviewerId, excludeTurns: true});
-  // `queue` inherits the existing session's policy and cannot override it.
+  // Both queue and steer inherit the existing session's policy.
   // Resume also leaves an already-loaded session's permissions unchanged.
   if (session?.sandbox?.type !== 'readOnly') throw new Error('The CR session is not confirmed read-only; check its sandbox before continuing');
 }
@@ -96,9 +96,10 @@ export async function prepareReviewer(client, store, spaceId, reviewerId) {
   return {pair, reviewer, developer};
 }
 
-export async function queueToReviewer(store, spaceId, reviewerId, text) {
+export async function deliverToReviewer(store, spaceId, reviewerId, text, deliver = deliverToThread) {
   const client = await CodexClient.connect();
-  try { await prepareReviewer(client, store, spaceId, reviewerId); }
-  finally { client.close(); }
-  return queueToThread(reviewerId, text);
+  try {
+    await prepareReviewer(client, store, spaceId, reviewerId);
+    return await deliver(reviewerId, text, client);
+  } finally { client.close(); }
 }

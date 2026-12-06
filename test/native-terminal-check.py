@@ -36,6 +36,7 @@ wss.on('connection', ws => ws.on('message', raw => {
   else if (req.method === 'config/read') result = {config:{mcp_servers:{serein:{args:[process.env.FAKE_MCP], env:{SEREIN_HOME:process.env.SEREIN_HOME, SEREIN_CODEX_SOCKET:process.env.FAKE_SOCKET}, default_tools_approval_mode:'approve'}}}};
   else if (req.method === 'thread/list') result = {data:threads, nextCursor:null};
   else if (req.method === 'thread/loaded/list') result = {data:threads.map(thread => thread.id)};
+  else if (req.method === 'thread/turns/list') result = {data:[], nextCursor:null};
   else { ws.send(JSON.stringify({id:req.id,error:{message:`Unsupported ${req.method}`}})); return; }
   ws.send(JSON.stringify({id:req.id,result}));
 }));

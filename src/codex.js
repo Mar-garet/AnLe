@@ -4,6 +4,17 @@ import WebSocket from 'ws';
 
 const exec = promisify(execFile);
 
+class CodexRpcError extends Error {
+  constructor({message, code}) {
+    super(message || 'Codex request failed');
+    this.code = code;
+  }
+}
+
+class UncertainSteerError extends Error {
+  deliveryState = 'unknown';
+}
+
 // The CLI's shared daemon speaks WebSocket over a local Unix socket.
 export class CodexClient {
   constructor(socketPath) {
@@ -48,7 +59,7 @@ export class CodexClient {
     const pending = this.pending.get(message.id);
     this.pending.delete(message.id);
     clearTimeout(pending.timer);
-    if (message.error) pending.reject(new Error(message.error.message || 'Codex request failed'));
+    if (message.error) pending.reject(new CodexRpcError(message.error));
     else pending.resolve(message.result);
   }
 
@@ -112,18 +123,70 @@ export class CodexClient {
   close() { this.ws?.close(); }
 }
 
-export async function queueToThread(threadId, text) {
-  const client = await CodexClient.connect();
+async function requireLoadedThread(client, threadId) {
+  const loaded = await client.request('thread/loaded/list');
+  if (!loaded.data.includes(threadId)) {
+    throw new Error('The target session is not connected to the shared Codex server. Open it with codex resume first.');
+  }
+}
+
+function unsupportedMethod(error) {
+  return error instanceof CodexRpcError && (error.code === -32601 || /^(?:method not found|unknown method)\b/i.test(error.message));
+}
+
+async function steerActiveTurn(client, threadId, text) {
+  let latest;
   try {
-    const loaded = await client.request('thread/loaded/list');
-    if (!loaded.data.includes(threadId)) {
-      throw new Error('The target session is not connected to the shared Codex server. Open it with codex resume first.');
-    }
-  } finally { client.close(); }
+    ({data: [latest]} = await client.request('thread/turns/list', {threadId, limit: 1, sortDirection: 'desc', itemsView: 'summary'}));
+  } catch (error) {
+    // Unsaved sessions have no turns to list. Older servers can still queue.
+    if (unsupportedMethod(error) || (error instanceof CodexRpcError && error.message.includes('thread/turns/list is unavailable before first user message'))) return false;
+    throw error;
+  }
+  if (latest?.status !== 'inProgress' || !latest.id) return false;
+
+  let result;
+  try {
+    result = await client.request('turn/steer', {
+      threadId,
+      expectedTurnId: latest.id,
+      input: [{type: 'text', text, text_elements: []}],
+    });
+  } catch (error) {
+    // These rejections mean Codex did not attach the message. A transport
+    // failure after the request was sent cannot establish that.
+    if (unsupportedMethod(error) || (error instanceof CodexRpcError && /^(no active turn to steer\b|expected active turn id\b|cannot steer a (review|compact) turn\b)/i.test(error.message))) return false;
+    if (error instanceof CodexRpcError) throw error;
+    throw new UncertainSteerError(error.message, {cause: error});
+  }
+  if (result?.turnId !== latest.id) {
+    throw new UncertainSteerError('Codex did not confirm steering the requested turn');
+  }
+  return true;
+}
+
+export async function deliverToThread(threadId, text, existingClient = null) {
+  const client = existingClient || await CodexClient.connect();
+  try {
+    await requireLoadedThread(client, threadId);
+    if (await steerActiveTurn(client, threadId, text)) return 'steered';
+    await enqueueOnSocket(client.socketPath, threadId, text);
+    return 'queued';
+  } finally { if (!existingClient) client.close(); }
+}
+
+export async function queueToThread(threadId, text, existingClient = null) {
+  const client = existingClient || await CodexClient.connect();
+  try {
+    await requireLoadedThread(client, threadId);
+    return await enqueueOnSocket(client.socketPath, threadId, text);
+  } finally { if (!existingClient) client.close(); }
+}
+
+async function enqueueOnSocket(socketPath, threadId, text) {
   // A queued message uses the target thread's settings. Newer Codex versions
   // reject approval, sandbox and working-directory overrides on `queue`.
-  const args = ['queue', '--thread', threadId, '--message', text];
-  if (process.env.SEREIN_CODEX_SOCKET) args.push('--remote', `unix://${process.env.SEREIN_CODEX_SOCKET}`);
+  const args = ['queue', '--thread', threadId, '--message', text, '--remote', `unix://${socketPath}`];
   const {stdout, stderr} = await exec('codex', args, {
     timeout: 30000,
     maxBuffer: 1024 * 1024,

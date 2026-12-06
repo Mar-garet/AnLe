@@ -82,6 +82,19 @@ test('reports a failed review without calling it clean', async t => {
   assert.equal(store.humanInbox().length, 0);
 });
 
+test('does not treat an unrelated final response as the result of a steered review', async t => {
+  const store = fixture(t);
+  const request = await sendMessage(store, {spaceId: 'default', senderId: 'dev', to: 'cr', body: 'Review the new change', replyExpected: true}, async () => 'steered');
+  const turn = reviewTurn(store, request, {result: 'No issues found in the previous change.'});
+  turn.items.unshift({type: 'userMessage', content: [{type: 'text', text: 'Review the previous change'}]});
+  const sent = [];
+  await reconcileCRReports(store, {request: async () => ({data: [turn]})}, {queue: async (id, text) => sent.push({id, text})});
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /without replying to this review request/);
+  assert.doesNotMatch(sent[0].text, /No issues found/);
+  assert.equal(store.humanInbox().length, 0);
+});
+
 test('an interrupted fallback is marked uncertain and is not resent', async t => {
   const store = fixture(t);
   const request = await sendMessage(store, {spaceId: 'default', senderId: 'dev', to: 'cr', body: 'Review', replyExpected: true}, async () => {});

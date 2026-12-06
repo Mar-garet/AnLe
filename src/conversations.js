@@ -1,3 +1,5 @@
+import {deliveryAccepted} from './message-status.js';
+
 // Messages are grouped only by an explicit context or a direct reply. Similar
 // text or matching participants alone do not imply a shared conversation.
 export function groupConversations(messages) {
@@ -15,7 +17,7 @@ export function groupConversations(messages) {
       if (!participants.has(entry.recipient_id)) participants.set(entry.recipient_id, entry.recipient_name);
     }
     const last = entries.at(-1);
-    const open = entries.filter(entry => entry.reply_expected === 1 && !entry.human_resolved_at && entry.reply_state !== 'replied' && ['queued', 'delivered'].includes(entry.state)).length;
+    const open = entries.filter(entry => entry.reply_expected === 1 && !entry.human_resolved_at && entry.reply_state !== 'replied' && deliveryAccepted(entry)).length;
     const issues = entries.filter(entry => ['failed', 'unknown'].includes(entry.state) || ['failed', 'unknown'].includes(entry.reply_state)).length;
     return {...root, conversation_id: id, conversation_size: entries.length,
       participants: [...participants].map(([participantId, name]) => ({id: participantId, name})),

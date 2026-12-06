@@ -13,10 +13,15 @@ function requestIds(turn) {
   return ids;
 }
 
-function fallbackBody(turn) {
+function fallbackBody(turn, request) {
   if (turn.status !== 'completed') {
     const detail = String(turn.error?.message || 'No further details').slice(0, 1000);
     return `[AnLe · CR review incomplete]\nThe CR ${turn.status} before it reported an outcome: ${detail}\nDo not treat this as a clean review.`;
+  }
+  // A steered request can share a turn with other work. The turn's final text
+  // has no message ID tying it to this particular review.
+  if (request.state === 'steered' && turn.items.filter(item => item.type === 'userMessage').length > 1) {
+    return '[AnLe · CR review incomplete]\nThe CR finished the current turn without replying to this review request. Inspect the CR session for context or ask for a separate result.';
   }
   const final = (turn.items || []).filter(item => item.type === 'agentMessage' &&
     (!item.phase || ['final_answer', 'finalAnswer'].includes(item.phase))).at(-1)?.text?.trim();
@@ -51,9 +56,10 @@ export async function reconcileCRReports(store, client, {queue, participantIds =
             if (!['completed', 'failed', 'interrupted'].includes(turn.status) || !turn.id) continue;
             if (!store.claimCRFallback(request, turn.id)) continue;
             try {
+              const body = fallbackBody(turn, request);
               const message = request.sender_id === request.report_recipient
-                ? await replyMessage(store, {spaceId: request.space_id, senderId: reviewerId, replyTo: id, body: fallbackBody(turn), replyExpected: false}, queue)
-                : await sendMessage(store, {spaceId: request.space_id, senderId: reviewerId, to: request.report_recipient, contextMessageId: id, body: fallbackBody(turn), replyExpected: false}, queue);
+                ? await replyMessage(store, {spaceId: request.space_id, senderId: reviewerId, replyTo: id, body, replyExpected: false}, queue)
+                : await sendMessage(store, {spaceId: request.space_id, senderId: reviewerId, to: request.report_recipient, contextMessageId: id, body, replyExpected: false}, queue);
               store.finishCRFallback(id, 'reported', {fallbackMessageId: message.id});
             } catch (error) {
               store.finishCRFallback(id, error.deliveryState === 'unknown' ? 'unknown' : 'failed', {fallbackMessageId: error.messageId, error: error.message || error});
